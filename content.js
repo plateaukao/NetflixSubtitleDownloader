@@ -44,21 +44,24 @@ let settings = {
   epubSubLang: ''
 };
 
+function syncSettingsToLocalStorage() {
+  try {
+    localStorage.setItem('NSD_force-all-lang', String(settings.forceSubs));
+    localStorage.setItem('NSD_pref-locale', settings.prefLocale || '');
+  } catch (_) {}
+}
+
 chrome.storage.local.get(settings, stored => {
   Object.assign(settings, stored);
+  syncSettingsToLocalStorage();
 });
 
 chrome.storage.onChanged.addListener((changes) => {
   for (const [key, { newValue }] of Object.entries(changes)) {
     if (key in settings) settings[key] = newValue;
   }
+  syncSettingsToLocalStorage();
 });
-
-// --- Inject page-level script ---
-const sc = document.createElement('script');
-sc.src = chrome.runtime.getURL('inject.js');
-sc.onload = () => sc.remove();
-(document.head || document.documentElement).appendChild(sc);
 
 // --- UI: download menu ---
 const MENU_HTML = `
@@ -289,10 +292,13 @@ class ProgressBar {
 
 // --- Process intercepted data ---
 function processSubInfo(result) {
-  const tracks = result.timedtexttracks;
+  const tracks = result.textTracks || result.timedtexttracks;
+  if (!Array.isArray(tracks)) return;
   const subs = {};
   for (const track of tracks) {
     if (track.isNoneTrack) continue;
+    const trackDownloadables = track.downloadables || track.ttDownloadables;
+    if (!trackDownloadables) continue;
 
     let type = SUB_TYPES[track.rawTrackType];
     if (typeof type === 'undefined') type = `[${track.rawTrackType}]`;
@@ -301,13 +307,13 @@ function processSubInfo(result) {
 
     const formats = {};
     for (const format of ALL_FORMATS) {
-      const downloadables = track.ttDownloadables[format];
+      const downloadables = trackDownloadables[format];
       if (!downloadables) continue;
       let urls;
       if (downloadables.downloadUrls) urls = Object.values(downloadables.downloadUrls);
       else if (downloadables.urls) urls = downloadables.urls.map(u => u.url);
       else continue;
-      formats[format] = [urls, EXTENSIONS[format]];
+      if (urls.length > 0) formats[format] = [urls, EXTENSIONS[format]];
     }
 
     if (Object.keys(formats).length > 0) {
@@ -318,6 +324,63 @@ function processSubInfo(result) {
     }
   }
   subCache[result.movieId] = subs;
+}
+
+function normalizeGraphqlMetadata(gqlData) {
+  if (!gqlData || !Array.isArray(gqlData.entities) || gqlData.entities.length === 0) return null;
+  const entity = gqlData.entities[0];
+  if (!entity || !entity.videoId) return null;
+
+  const toArtList = (...imgs) => imgs
+    .filter(img => img && img.url)
+    .map(img => ({ url: img.url, w: img.width || 0, h: img.height || 0 }));
+
+  if (entity.__typename === 'Episode' && entity.parentShow) {
+    const show = entity.parentShow;
+    const seasonEdges = (show.seasons && Array.isArray(show.seasons.edges)) ? show.seasons.edges : [];
+    const seasons = [];
+    for (const se of seasonEdges) {
+      const sn = se && se.node;
+      if (!sn) continue;
+      const epEdges = (sn.episodes && Array.isArray(sn.episodes.edges)) ? sn.episodes.edges : [];
+      const episodes = [];
+      for (const ee of epEdges) {
+        const en = ee && ee.node;
+        if (!en || !en.videoId) continue;
+        episodes.push({
+          seq: en.number,
+          id: en.videoId,
+          title: en.title || '',
+          hiddenEpisodeNumbers: !!sn.hasTitleBehavior
+        });
+      }
+      seasons.push({ seq: sn.number, episodes });
+    }
+    return {
+      video: {
+        type: 'show',
+        id: show.videoId,
+        title: show.title || entity.title || '',
+        currentEpisode: entity.videoId,
+        seasons,
+        boxart: toArtList(show.boxart, show.artwork720),
+        artwork: toArtList(show.artwork720, entity.still1080),
+        storyart: toArtList(show.storyart720, entity.thumb197)
+      }
+    };
+  }
+
+  const type = entity.__typename === 'Supplemental' ? 'supplemental' : 'movie';
+  return {
+    video: {
+      type,
+      id: entity.videoId,
+      title: entity.title || '',
+      boxart: toArtList(entity.boxart, entity.artwork720),
+      artwork: toArtList(entity.artwork720, entity.still1080),
+      storyart: toArtList(entity.storyart720, entity.thumb197)
+    }
+  };
 }
 
 function processMetadata(data) {
@@ -920,6 +983,10 @@ window.addEventListener('netflix_sub_downloader_data', e => {
   if (type === 'subs') processSubInfo(data);
   else if (type === 'id_override') idOverrides[data[0]] = data[1];
   else if (type === 'metadata') processMetadata(data);
+  else if (type === 'graphql_metadata') {
+    const normalized = normalizeGraphqlMetadata(data);
+    if (normalized) processMetadata(normalized);
+  }
   else if (type === 'boxart') { if (data && !coverCandidates.includes(data)) coverCandidates.unshift(data); }
   else if (type === 'popstate') {
     const menu = document.getElementById('nsd-menu');

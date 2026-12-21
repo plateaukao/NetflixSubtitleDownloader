@@ -23,31 +23,51 @@
   const origOpen = XMLHttpRequest.prototype.open;
   const origFetch = window.fetch;
 
-  JSON.parse = function (text) {
-    const data = origParse(text);
-    if (data && data.result && data.result.timedtexttracks && data.result.movieId) {
+  // Deduplicate GraphQL metadata events (may be observed via both fetch and JSON.parse)
+  let lastGraphqlKey = null;
+  const emitGraphqlMetadata = gqlData => {
+    if (!gqlData || !Array.isArray(gqlData.entities) || gqlData.entities.length === 0) return;
+    const entity = gqlData.entities[0];
+    if (!entity || !entity.videoId) return;
+    const key = `${entity.videoId}:${document.location.pathname}`;
+    if (key === lastGraphqlKey) return;
+    lastGraphqlKey = key;
+    window.dispatchEvent(new CustomEvent('netflix_sub_downloader_data', {
+      detail: { type: 'graphql_metadata', data: gqlData }
+    }));
+  };
+
+  JSON.parse = function (...args) {
+    const data = origParse.apply(this, args);
+    if (data && data.result && (data.result.textTracks || data.result.timedtexttracks) && data.result.movieId) {
       window.dispatchEvent(new CustomEvent('netflix_sub_downloader_data', {
         detail: { type: 'subs', data: data.result }
       }));
     }
+    if (data && data.data && Array.isArray(data.data.entities)) {
+      emitGraphqlMetadata(data.data);
+    }
     return data;
   };
 
-  JSON.stringify = function (data) {
+  JSON.stringify = function (...args) {
+    const data = args[0];
     if (data && typeof data.url === 'string' && data.url.search(MANIFEST_PATTERN) > -1) {
       for (const v of Object.values(data)) {
         try {
-          if (v.profiles) {
-            for (const profile of ALL_FORMATS) {
-              if (!v.profiles.includes(profile)) {
-                v.profiles.unshift(profile);
+          if (v && typeof v === 'object') {
+            if (Array.isArray(v.profiles)) {
+              for (const profile of ALL_FORMATS) {
+                if (!v.profiles.includes(profile)) {
+                  v.profiles.unshift(profile);
+                }
               }
             }
+            if ((v.showAllSubDubTracks != null || Array.isArray(v.profiles)) && forceSubs)
+              v.showAllSubDubTracks = true;
+            if (prefLocale !== '')
+              v.preferredTextLocale = prefLocale;
           }
-          if (v.showAllSubDubTracks != null && forceSubs)
-            v.showAllSubDubTracks = true;
-          if (prefLocale !== '')
-            v.preferredTextLocale = prefLocale;
         } catch (e) {
           if (!(e instanceof TypeError)) throw e;
         }
@@ -62,7 +82,7 @@
           }));
       } catch (_) {}
     }
-    return origStringify(data);
+    return origStringify.apply(this, args);
   };
 
   XMLHttpRequest.prototype.open = function () {
@@ -81,12 +101,23 @@
 
   window.fetch = async (...args) => {
     const response = origFetch(...args);
-    if (args[0] && typeof args[0] === 'string' && args[0].includes('/metadata?')) {
-      const copied = (await response).clone();
-      const data = await copied.json();
-      window.dispatchEvent(new CustomEvent('netflix_sub_downloader_data', {
-        detail: { type: 'metadata', data: data }
-      }));
+    const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+    if (url.includes('/metadata?')) {
+      try {
+        const copied = (await response).clone();
+        const data = await copied.json();
+        window.dispatchEvent(new CustomEvent('netflix_sub_downloader_data', {
+          detail: { type: 'metadata', data: data }
+        }));
+      } catch (_) {}
+    } else if (url.includes('/graphql')) {
+      try {
+        const copied = (await response).clone();
+        const data = await copied.json();
+        if (data && data.data && Array.isArray(data.data.entities)) {
+          emitGraphqlMetadata(data.data);
+        }
+      } catch (_) {}
     }
     return response;
   };
@@ -131,5 +162,10 @@
       }
     }
   });
-  observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+  const startObserver = () => {
+    const target = document.body || document.documentElement;
+    if (target) observer.observe(target, { childList: true, subtree: true });
+  };
+  if (document.body || document.documentElement) startObserver();
+  else window.addEventListener('DOMContentLoaded', startObserver, { once: true });
 })(["imsc1.1", "dfxp-ls-sdh", "webvtt-lssdh-ios8", "simplesdh"]);
