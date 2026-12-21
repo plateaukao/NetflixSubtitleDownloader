@@ -13,6 +13,12 @@
   "content_scripts": [
     {
       "matches": ["https://www.netflix.com/*"],
+      "js": ["inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.netflix.com/*"],
       "js": ["lib/jszip.min.js", "lib/FileSaver.min.js", "epub.js", "content.js"],
       "run_at": "document_start"
     },
